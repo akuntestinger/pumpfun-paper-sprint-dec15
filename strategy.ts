@@ -73,7 +73,19 @@ export interface Params {
   probeCooldownSlots: number;
 }
 
-export const PARAMS: Params = {
+// Parameters are grouped by the sleeve that consumes them so a sweep can
+// vary one sleeve's knobs without touching the other, and so the reason
+// each band exists stays next to its numbers. PARAMS below is just the
+// merge of the three groups; validateParams() then checks the cross-field
+// invariants the logic silently relies on (ordered bands, sizing caps that
+// nest, probe size above the counted round-trip bar, ...). A parameter set
+// that breaks one of those would not fail loudly in onBatch -- it would
+// quietly trade differently -- so it is rejected at construction instead.
+
+// Core entry signal: only a capitulation that is already being reclaimed.
+// The drawdown band excludes both shallow dips (no exhaustion yet) and
+// near-total collapses (usually a dead or rugged curve, not a reclaim).
+const CORE_SIGNAL_PARAMS = {
   minAgeSlots: 600,
   realMinSol: 6,
   realMaxSol: 60,
@@ -88,6 +100,14 @@ export const PARAMS: Params = {
   minBuyers: 8,
   maxBuyerShare: 0.4,
   creatorSellBlockSlots: 250,
+};
+
+// Core sizing and exits: first tranche is deliberately smaller than the
+// confirmed add, so most capital only goes in after price proves the
+// reclaim. Take-profit sits above the trail arm, and the graduation trail
+// is tighter than the normal trail because a curve nearing completion can
+// reverse violently once inflow stalls.
+const CORE_EXIT_PARAMS = {
   trancheSol: 0.12,
   addStep: 0.1,
   addSol: 0.2,
@@ -105,6 +125,13 @@ export const PARAMS: Params = {
   staleSlots: 300,
   buySlippageBps: 600,
   sellSlippageBps: 5000,
+};
+
+// Pacing probes: probeSol must stay above the 0.01 SOL counted round-trip
+// bar or a probe would not count toward the distinct-coin minimum; the
+// pacing target spreads probes over elapsed time instead of front-loading
+// them, so a quiet final window still gets covered.
+const PROBE_PARAMS = {
   probeSol: 0.012,
   targetCoinsCap: 34,
   pacingBase: 12,
@@ -117,6 +144,95 @@ export const PARAMS: Params = {
   probeBuySlippageBps: 300,
   probeCooldownSlots: 30,
 };
+
+export const PARAMS: Params = {
+  ...CORE_SIGNAL_PARAMS,
+  ...CORE_EXIT_PARAMS,
+  ...PROBE_PARAMS,
+};
+
+function invariant(ok: boolean, message: string): void {
+  if (!ok) throw new RangeError(`invalid strategy params: ${message}`);
+}
+
+/**
+ * Reject parameter sets that break the ordering/nesting assumptions the
+ * trading logic relies on. Returns the set unchanged when it is sane, so
+ * callers can write `const p = validateParams(params)`.
+ */
+export function validateParams(p: Params): Params {
+  // Every field must be a finite number; a NaN would make every comparison
+  // in onBatch false and silently disable a sleeve.
+  for (const [name, value] of Object.entries(p)) {
+    invariant(Number.isFinite(value), `${name} must be finite, got ${value}`);
+  }
+
+  // Core signal bands must be ordered and inside their natural ranges.
+  invariant(p.minAgeSlots > 0, 'minAgeSlots must be positive');
+  invariant(p.realMinSol > 0 && p.realMinSol < p.realMaxSol,
+    'real reserve band must satisfy 0 < realMinSol < realMaxSol');
+  invariant(p.drawdownLow > 0 && p.drawdownLow < p.drawdownHigh && p.drawdownHigh < 1,
+    'drawdown band must satisfy 0 < drawdownLow < drawdownHigh < 1');
+  invariant(p.sellDecayMax > 0 && p.sellDecayMax <= 1,
+    'sellDecayMax is a share of prior sell volume, in (0, 1]');
+  invariant(p.minPrevSellSol > 0, 'minPrevSellSol must be positive');
+  invariant(p.vwapWindow > 0 && p.flowWindow > 0, 'stat windows must be positive');
+  invariant(p.reclaimOffLow >= 0 && p.reclaimOffLow < p.drawdownLow,
+    'reclaimOffLow must be a small bounce off the low, below drawdownLow');
+  invariant(p.flowMinSol > 0, 'flowMinSol must be positive');
+  invariant(p.minBuyers >= 2, 'minBuyers must require more than one buyer');
+  invariant(p.maxBuyerShare > 0 && p.maxBuyerShare <= 1,
+    'maxBuyerShare is a share of buy volume, in (0, 1]');
+  invariant(p.creatorSellBlockSlots >= 0, 'creatorSellBlockSlots cannot be negative');
+
+  // Core sizing caps must nest: tranche + add fits one position, and one
+  // position fits the total exposure budget.
+  invariant(p.trancheSol > 0 && p.addSol > 0, 'core tranches must be positive');
+  invariant(p.addStep > 0, 'addStep must be a positive confirmation move');
+  invariant(p.trancheSol + p.addSol <= p.maxPositionSol,
+    'trancheSol + addSol must fit within maxPositionSol');
+  invariant(p.maxPositionSol <= p.maxExposureSol,
+    'maxPositionSol must fit within maxExposureSol');
+  invariant(p.maxCoreOpen >= 1, 'maxCoreOpen must allow at least one position');
+
+  // Exit ladder must be ordered: stop inside the trail width, trail armed
+  // before take-profit, graduation trail tighter than the normal trail.
+  invariant(p.stopLoss > 0 && p.stopLoss < 1, 'stopLoss is a fraction in (0, 1)');
+  invariant(p.trail > 0 && p.trail < p.trailArm,
+    'trail width must be positive and below the trailArm gain');
+  invariant(p.trailArm < p.tp1, 'trail must arm before the take-profit level');
+  invariant(p.gradTrail > 0 && p.gradTrail < p.trail,
+    'gradTrail must be tighter than the normal trail');
+  invariant(p.gradRealSol > p.realMinSol && p.gradFlow60Sol > 0,
+    'graduation ride needs a large reserve and positive inflow thresholds');
+  invariant(p.staleSlots > 0 && p.staleSlots < p.maxHoldSlots,
+    'stale stop must trigger before the hard max-hold stop');
+  invariant(p.buySlippageBps >= 0 && p.buySlippageBps <= 10_000,
+    'buySlippageBps must be within [0, 10000]');
+  invariant(p.sellSlippageBps >= p.buySlippageBps && p.sellSlippageBps <= 10_000,
+    'exits must tolerate at least as much slippage as entries, within [0, 10000]');
+
+  // Probes: size above the counted bar, pacing target reachable and above
+  // the distinct-coin minimum the sleeve exists to insure.
+  invariant(p.probeSol >= 0.01, 'probeSol must clear the 0.01 SOL counted bar');
+  invariant(p.probeSol < p.trancheSol, 'probes must stay smaller than a core tranche');
+  invariant(p.targetCoinsCap >= 20, 'targetCoinsCap must cover the 20-coin minimum');
+  invariant(p.pacingBase >= 0 && p.pacingBase <= p.targetCoinsCap,
+    'pacingBase cannot exceed targetCoinsCap');
+  invariant(p.pacingPerHour >= 0 && p.slotsPerHour > 0,
+    'pacing rate needs a positive slots-per-hour divisor');
+  invariant(p.probeRealMinSol > 0 && p.probeRealMinSol < p.realMinSol,
+    'probes may use thinner curves than the core, but not empty ones');
+  invariant(p.probeMinAgeSlots > 0 && p.probeMinAgeSlots < p.minAgeSlots,
+    'probes may use younger curves than the core');
+  invariant(p.probeMaxRange60 > 0, 'probeMaxRange60 must be positive');
+  invariant(p.probeMaxStaleSlots > 0 && p.probeCooldownSlots >= 0,
+    'probe staleness/cooldown slots must be sane');
+  invariant(p.probeBuySlippageBps >= 0 && p.probeBuySlippageBps <= p.buySlippageBps,
+    'quiet-curve probes must not accept more slippage than core entries');
+
+  return p;
+}
 
 const LAMPORTS = 1_000_000_000;
 const COUNTED_MIN_BUY = 10_000_000n; // 0.01 SOL round-trip bar
@@ -160,6 +276,9 @@ interface WindowStats {
 }
 
 export function createStrategy(p: Params = PARAMS) {
+  // Fail fast on a parameter set whose bands/caps do not nest the way the
+  // logic below assumes, rather than trading on silently broken thresholds.
+  p = validateParams(p);
   const tapes = new Map<string, MintTape>();
   const core = new Map<string, CoreMeta>();
   const enteredCore = new Set<string>();
